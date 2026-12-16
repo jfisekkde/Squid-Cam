@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <!-- Full-screen mobile viewport without user zooming -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    
+    <!-- Apple & Android Standalone Mobile App Meta Tags (No icon tags included) -->
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Squid Camera">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="theme-color" content="#000000">
+
+    <title>Squid Camera</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+
+        html, body {
+            width: 100%;
+            height: 100%;
+            background-color: #000000;
+            overflow: hidden;
+            touch-action: manipulation;
+        }
+
+        /* Live camera viewfinder canvas with custom color tone & soft old-iPad camera quality */
+        #viewfinder-canvas {
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+            display: block;
+            filter: brightness(1.14) contrast(0.95) saturate(0.50) blur(0.6px);
+        }
+
+        /* Subtle old-iPad sensor grain overlay on viewfinder */
+        .ipad-grain {
+            pointer-events: none;
+            background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)' opacity='0.14'/%3E%3C/svg%3E");
+            mix-blend-mode: overlay;
+        }
+
+        .mirror-front {
+            transform: scaleX(-1);
+        }
+
+        /* Snapchat-style shutter ring */
+        .shutter-btn {
+            width: 78px;
+            height: 78px;
+            border-radius: 9999px;
+            border: 5px solid #ffffff;
+            background: rgba(255, 255, 255, 0.16);
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
+            transition: transform 0.12s ease, background-color 0.12s ease;
+        }
+
+        .shutter-btn:active {
+            transform: scale(0.9);
+            background: rgba(255, 255, 255, 0.45);
+        }
+
+        /* Screen flash animation on photo capture */
+        @keyframes shutterFlash {
+            0% { opacity: 0.9; }
+            100% { opacity: 0; }
+        }
+
+        .flash-active {
+            animation: shutterFlash 0.25s ease-out forwards;
+        }
+
+        /* Safe area padding helpers */
+        .safe-top {
+            padding-top: max(18px, env(safe-area-inset-top));
+        }
+        .safe-bottom {
+            padding-bottom: max(28px, env(safe-area-inset-bottom));
+        }
+    </style>
+</head>
+<body class="relative w-screen h-screen bg-black overflow-hidden">
+
+    <!-- 1. ONE-TIME SETUP SCREEN: Import Permanent Sticker Image -->
+    <div id="setup-screen" class="hidden absolute inset-0 z-50 bg-neutral-950 flex flex-col items-center justify-center p-6 text-center">
+        <div class="max-w-xs w-full bg-neutral-900/90 border border-neutral-800 rounded-3xl p-6 shadow-2xl space-y-5">
+            <div class="w-16 h-16 rounded-2xl bg-yellow-400/15 border border-yellow-400/30 flex items-center justify-center mx-auto text-3xl">
+                📸
+            </div>
+            <div>
+                <h1 class="text-white font-bold text-xl tracking-tight">Squid Camera</h1>
+                <p class="text-neutral-400 text-xs mt-1.5 leading-relaxed">
+                    Import your sticker image once. It will be saved permanently and stamped onto every photo you snap.
+                </p>
+            </div>
+
+            <label for="sticker-input" class="cursor-pointer block w-full py-3.5 px-4 rounded-2xl bg-yellow-400 text-black font-bold text-sm tracking-wide active:scale-95 transition shadow-lg shadow-yellow-400/20">
+                Import Permanent Image
+            </label>
+            <input id="sticker-input" type="file" accept="image/*" class="hidden">
+        </div>
+    </div>
+
+    <!-- 2. CAMERA PERMISSION FALLBACK PROMPT (If browser requires a tap to grant camera) -->
+    <div id="permission-screen" class="hidden absolute inset-0 z-40 bg-black flex flex-col items-center justify-center p-6 text-center">
+        <div class="max-w-xs w-full space-y-4">
+            <p id="permission-msg" class="text-neutral-300 text-sm">Camera access is required to use Squid Camera.</p>
+            <button id="enable-cam-btn" class="w-full py-3.5 px-6 rounded-2xl bg-yellow-400 text-black font-bold text-sm active:scale-95 transition">
+                Allow Camera Access
+            </button>
+        </div>
+    </div>
+
+    <!-- 3. MAIN SNAPCHAT-INSPIRED CAMERA VIEWFINDER -->
+    <div id="camera-view" class="relative w-full h-full">
+        <!-- Canvas viewfinder prevents iOS Safari from opening native "LIVE" video player controls -->
+        <canvas id="viewfinder-canvas"></canvas>
+
+        <!-- Subtle Old-iPad Sensor Grain Overlay -->
+        <div class="ipad-grain absolute inset-0 z-10"></div>
+
+        <!-- White Shutter Flash Overlay -->
+        <div id="flash-overlay" class="pointer-events-none absolute inset-0 bg-white opacity-0 z-20"></div>
+
+        <!-- Top Floating Pill Controls (Snapchat Style) -->
+        <div class="safe-top absolute top-0 left-0 right-0 px-4 flex items-center justify-between z-30">
+            <!-- Left: Subtle Filter Badge -->
+            <div class="px-3 py-1.5 rounded-full bg-black/40 backdrop-blur-md border border-white/10 text-white/90 text-xs font-semibold tracking-wide">
+                Squid Tone
+            </div>
+
+            <!-- Right: Camera Controls Pill (Flip Camera & Flash) -->
+            <div class="flex flex-col space-y-3 bg-black/40 backdrop-blur-md border border-white/10 rounded-full p-2">
+                <!-- Flip Front / Back Camera -->
+                <button id="flip-btn" class="w-9 h-9 rounded-full flex items-center justify-center text-white active:scale-90 transition" aria-label="Flip Camera">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                    </svg>
+                </button>
+
+                <!-- Screen Flash Toggle -->
+                <button id="flash-toggle-btn" class="w-9 h-9 rounded-full flex items-center justify-center text-white/70 active:scale-90 transition" aria-label="Toggle Flash">
+                    <svg id="flash-icon" xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Bottom Capture Shutter (Always Visible Over Viewfinder) -->
+        <div class="safe-bottom absolute bottom-0 left-0 right-0 flex flex-col items-center justify-end z-30 pointer-events-none">
+            <button id="shutter-btn" class="shutter-btn pointer-events-auto" aria-label="Take Photo"></button>
+        </div>
+    </div>
+
+    <!-- 4. PHOTO PREVIEW & SAVE / DISCARD OVERLAY (Snapchat Style) -->
+    <div id="preview-view" class="hidden absolute inset-0 z-40 bg-black flex flex-col justify-between">
+        <img id="captured-preview" src="" alt="Captured Snap" class="w-full h-full object-cover">
+
+        <!-- Top Left Discard ('X') Button -->
+        <div class="safe-top absolute top-0 left-0 right-0 px-4 flex items-center justify-between">
+            <button id="discard-btn" class="w-11 h-11 rounded-full bg-black/50 backdrop-blur-md border border-white/15 flex items-center justify-center text-white active:scale-90 transition shadow-lg" aria-label="Discard Photo">
+                <svg xmlns="http://www.w3.org/2000/svg" class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+            </button>
+        </div>
+
+        <!-- Bottom Left Save to Camera Roll Button & Toast -->
+        <div class="safe-bottom absolute bottom-0 left-0 right-0 px-5 flex items-center justify-between">
+            <button id="save-btn" class="flex items-center space-x-2 px-5 py-3 rounded-full bg-black/55 backdrop-blur-md border border-white/20 text-white font-semibold text-sm active:scale-95 transition shadow-xl">
+                <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.3">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                </svg>
+                <span id="save-btn-text">Save</span>
+            </button>
+
+            <button id="done-btn" class="px-6 py-3 rounded-full bg-yellow-400 text-black font-bold text-sm active:scale-95 transition shadow-xl">
+                Done
+            </button>
+        </div>
+    </div>
+
+    <!-- Offscreen Canvas for High-Res Photo Processing & Sticker Compositing -->
+    <canvas id="render-canvas" class="hidden"></canvas>
+
+    <script>
+        /**
+         * ============================================================================
+         * 1. STANDALONE WEB APP MANIFEST (NO ICON CODE INCLUDED)
+         * ============================================================================
+         */
+        (function setupStandaloneManifest() {
+            try {
+                const manifest = {
+                    name: "Squid Camera",
+                    short_name: "Squid Camera",
+                    start_url: ".",
+                    display: "standalone",
+                    background_color: "#000000",
+                    theme_color: "#000000",
+                    orientation: "portrait"
+                };
+                const blob = new Blob([JSON.stringify(manifest)], { type: 'application/json' });
+                const link = document.createElement('link');
+                link.rel = 'manifest';
+                link.href = URL.createObjectURL(blob);
+                document.head.appendChild(link);
+            } catch (e) {}
+        })();
+
+        /**
+         * ============================================================================
+         * 2. PERMANENT INDEXEDDB STORAGE FOR THE STICKER IMAGE
+         * ============================================================================
+         */
+        const DB_NAME = 'SquidCameraDB';
+        const STORE_NAME = 'stickerStore';
+        const STICKER_KEY = 'permanent_sticker';
+
+        function openDB() {
+            return new Promise((resolve, reject) => {
+                const req = indexedDB.open(DB_NAME, 1);
+                req.onupgradeneeded = (e) => {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains(STORE_NAME)) {
+                        db.createObjectStore(STORE_NAME);
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function saveStickerBlob(blob) {
+            const db = await openDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(STORE_NAME, 'readwrite');
+                tx.objectStore(STORE_NAME).put(blob, STICKER_KEY);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+        }
+
+        async function loadStickerBlob() {
+            const db = await openDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(STORE_NAME, 'readonly');
+                const req = tx.objectStore(STORE_NAME).get(STICKER_KEY);
+                req.onsuccess = () => resolve(req.result || null);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        let stickerImageObj = null;
+
+        function loadHtmlImageFromBlob(blob) {
+            return new Promise((resolve, reject) => {
+                const url = URL.createObjectURL(blob);
+                const img = new Image();
+                img.onload = () => resolve(img);
+                img.onerror = (err) => reject(err);
+                img.src = url;
+            });
+        }
+
+        /**
+         * ============================================================================
+         * 3. CAMERA STREAM & SNAPCHAT-STYLE CONTROLS
+         * ============================================================================
+         */
+        // Hidden offscreen video element feeds the live canvas so iOS never triggers native "LIVE" full-screen media UI
+        const videoEl = document.createElement('video');
+        videoEl.autoplay = true;
+        videoEl.muted = true;
+        videoEl.playsInline = true;
+        videoEl.setAttribute('playsinline', '');
+        videoEl.setAttribute('webkit-playsinline', '');
+
+        const viewfinderCanvas = document.getElementById('viewfinder-canvas');
+        const vfCtx = viewfinderCanvas.getContext('2d');
+        const setupScreen = document.getElementById('setup-screen');
+        const permissionScreen = document.getElementById('permission-screen');
+        const permissionMsg = document.getElementById('permission-msg');
+        const previewView = document.getElementById('preview-view');
+        const capturedPreview = document.getElementById('captured-preview');
+        const renderCanvas = document.getElementById('render-canvas');
+        const flashOverlay = document.getElementById('flash-overlay');
+
+        let currentStream = null;
+        let facingMode = 'environment'; // Start with rear camera ('user' for selfie)
+        let flashEnabled = false;
+        let lastCapturedDataUrl = null;
+        let lastCapturedBlob = null;
+        let viewfinderLoopId = null;
+
+        function renderLiveViewfinder() {
+            viewfinderLoopId = requestAnimationFrame(renderLiveViewfinder);
+
+            if (!videoEl.videoWidth || !videoEl.videoHeight) return;
+
+            const screenW = window.innerWidth;
+            const screenH = window.innerHeight;
+            if (viewfinderCanvas.width !== screenW || viewfinderCanvas.height !== screenH) {
+                viewfinderCanvas.width = screenW;
+                viewfinderCanvas.height = screenH;
+            }
+
+            const screenAspect = screenW / screenH;
+            const vidW = videoEl.videoWidth;
+            const vidH = videoEl.videoHeight;
+            const vidAspect = vidW / vidH;
+
+            let sx = 0, sy = 0, sWidth = vidW, sHeight = vidH;
+            if (vidAspect > screenAspect) {
+                sWidth = vidH * screenAspect;
+                sx = (vidW - sWidth) / 2;
+            } else {
+                sHeight = vidW / screenAspect;
+                sy = (vidH - sHeight) / 2;
+            }
+
+            vfCtx.save();
+            if (facingMode === 'user') {
+                vfCtx.translate(screenW, 0);
+                vfCtx.scale(-1, 1);
+            }
+            vfCtx.drawImage(videoEl, sx, sy, sWidth, sHeight, 0, 0, screenW, screenH);
+            vfCtx.restore();
+        }
+
+        async function startCamera() {
+            if (currentStream) {
+                currentStream.getTracks().forEach(track => track.stop());
+                currentStream = null;
+            }
+
+            try {
+                // Request lower VGA-style resolution (640x480) like an older iPad camera
+                const constraints = {
+                    audio: false,
+                    video: {
+                        facingMode: facingMode,
+                        width: { ideal: 640 },
+                        height: { ideal: 480 }
+                    }
+                };
+
+                currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+                videoEl.srcObject = currentStream;
+
+                permissionScreen.classList.add('hidden');
+
+                try {
+                    await videoEl.play();
+                } catch (playErr) {
+                    console.warn("Autoplay retry:", playErr);
+                }
+
+                if (!viewfinderLoopId) {
+                    renderLiveViewfinder();
+                }
+            } catch (err) {
+                permissionMsg.textContent = "Please allow camera access in your device settings or tap below.";
+                permissionScreen.classList.remove('hidden');
+            }
+        }
+
+        // Keep live video feed active if iOS pauses it on touch or app resume
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && currentStream && videoEl.paused) {
+                videoEl.play().catch(() => {});
+            }
+        });
+
+        document.getElementById('enable-cam-btn').addEventListener('click', startCamera);
+
+        // Flip Camera (Front / Back)
+        document.getElementById('flip-btn').addEventListener('click', () => {
+            facingMode = facingMode === 'environment' ? 'user' : 'environment';
+            startCamera();
+        });
+
+        // Toggle Flash
+        const flashToggleBtn = document.getElementById('flash-toggle-btn');
+        flashToggleBtn.addEventListener('click', () => {
+            flashEnabled = !flashEnabled;
+            flashToggleBtn.classList.toggle('text-yellow-400', flashEnabled);
+            flashToggleBtn.classList.toggle('text-white/70', !flashEnabled);
+        });
+
+        /**
+         * ============================================================================
+         * 4. COLOR GRADING (+20 Exposure, -10% Saturation, -5% Contrast, +2% Vibrance)
+         *    & RANDOM UPRIGHT STICKER STAMPING
+         * ============================================================================
+         */
+        function applyCustomColorGrade(ctx, width, height) {
+            const imgData = ctx.getImageData(0, 0, width, height);
+            const data = imgData.data;
+
+            // +20 exposure (~1.14x luminance lift)
+            const exposureMult = 1.14;
+            // -5% contrast
+            const contrastFactor = 0.95;
+            // -50% total saturation (-10% original + -40% additional) combined with +2% vibrance
+            const satMult = 0.50;
+            const vibranceBoost = 0.02;
+
+            for (let i = 0; i < data.length; i += 4) {
+                let r = data[i];
+                let g = data[i + 1];
+                let b = data[i + 2];
+
+                // 1. Exposure (+20)
+                r *= exposureMult;
+                g *= exposureMult;
+                b *= exposureMult;
+
+                // 2. Contrast (-5%)
+                r = (r - 128) * contrastFactor + 128;
+                g = (g - 128) * contrastFactor + 128;
+                b = (b - 128) * contrastFactor + 128;
+
+                // 3. Saturation (-10%) + Vibrance (+2%)
+                const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                const maxChannel = Math.max(r, g, b);
+                const minChannel = Math.min(r, g, b);
+                const currentSat = maxChannel > 0 ? (maxChannel - minChannel) / maxChannel : 0;
+
+                // Vibrance selectively boosts lower-saturated colors slightly (+2%)
+                const effectiveSat = satMult + vibranceBoost * (1 - currentSat);
+
+                r = lum + (r - lum) * effectiveSat;
+                g = lum + (g - lum) * effectiveSat;
+                b = lum + (b - lum) * effectiveSat;
+
+                // 4. Subtle Old-iPad CMOS Sensor Noise
+                const sensorNoise = (Math.random() - 0.5) * 14;
+                r += sensorNoise;
+                g += sensorNoise;
+                b += sensorNoise;
+
+                data[i] = Math.min(255, Math.max(0, r));
+                data[i + 1] = Math.min(255, Math.max(0, g));
+                data[i + 2] = Math.min(255, Math.max(0, b));
+            }
+
+            ctx.putImageData(imgData, 0, 0);
+        }
+
+        function capturePhoto() {
+            if (!videoEl.videoWidth || !videoEl.videoHeight) return;
+
+            // Trigger screen flash visual effect
+            if (flashEnabled) {
+                flashOverlay.style.opacity = '1';
+            } else {
+                flashOverlay.classList.remove('flash-active');
+                void flashOverlay.offsetWidth;
+                flashOverlay.classList.add('flash-active');
+            }
+
+            setTimeout(() => {
+                if (flashEnabled) flashOverlay.style.opacity = '0';
+
+                // Match the exact visible viewport aspect ratio (object-fit: cover crop)
+                const screenW = window.innerWidth;
+                const screenH = window.innerHeight;
+                const screenAspect = screenW / screenH;
+
+                const vidW = videoEl.videoWidth;
+                const vidH = videoEl.videoHeight;
+                const vidAspect = vidW / vidH;
+
+                let sx = 0, sy = 0, sWidth = vidW, sHeight = vidH;
+                if (vidAspect > screenAspect) {
+                    sWidth = vidH * screenAspect;
+                    sx = (vidW - sWidth) / 2;
+                } else {
+                    sHeight = vidW / screenAspect;
+                    sy = (vidH - sHeight) / 2;
+                }
+
+                // Cap output resolution to old iPad VGA-class dimensions (~480px wide)
+                const targetWidth = 480;
+                const targetHeight = Math.round(targetWidth / screenAspect);
+                renderCanvas.width = targetWidth;
+                renderCanvas.height = targetHeight;
+                const ctx = renderCanvas.getContext('2d', { willReadFrequently: true });
+
+                // Downsample slightly first to mimic low-res old iPad optics & soft sharpness
+                const lowResW = Math.round(targetWidth * 0.62);
+                const lowResH = Math.round(targetHeight * 0.62);
+                const tempCanvas = document.createElement('canvas');
+                tempCanvas.width = lowResW;
+                tempCanvas.height = lowResH;
+                const tempCtx = tempCanvas.getContext('2d');
+
+                tempCtx.save();
+                if (facingMode === 'user') {
+                    tempCtx.translate(lowResW, 0);
+                    tempCtx.scale(-1, 1);
+                }
+                tempCtx.drawImage(videoEl, sx, sy, sWidth, sHeight, 0, 0, lowResW, lowResH);
+                tempCtx.restore();
+
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'low';
+                ctx.drawImage(tempCanvas, 0, 0, lowResW, lowResH, 0, 0, renderCanvas.width, renderCanvas.height);
+
+                // Apply exact color tone (+20 exposure, -10% saturation, -5% contrast, +2% vibrance) + sensor noise
+                applyCustomColorGrade(ctx, renderCanvas.width, renderCanvas.height);
+
+                // Stamp the permanent imported sticker image
+                if (stickerImageObj) {
+                    // Size varies subtly up to 1/5.5th of the screen width (e.g. between 1/8.5th and 1/5.5th)
+                    const maxStickerWidth = renderCanvas.width / 5.5;
+                    const minStickerWidth = renderCanvas.width / 8.5;
+                    const stickerW = minStickerWidth + Math.random() * (maxStickerWidth - minStickerWidth);
+
+                    const imgAspect = (stickerImageObj.naturalWidth && stickerImageObj.naturalHeight)
+                        ? stickerImageObj.naturalHeight / stickerImageObj.naturalWidth
+                        : 1;
+                    const stickerH = stickerW * imgAspect;
+
+                    // Upright rotation only: strictly between -30 degrees and +30 degrees
+                    const angleDeg = (Math.random() * 60) - 30;
+                    const angleRad = (angleDeg * Math.PI) / 180;
+
+                    // Random position inside photo bounds with safe edge margin so it stays fully visible
+                    const marginX = stickerW * 0.75;
+                    const marginY = stickerH * 0.75;
+                    const minX = Math.min(marginX, renderCanvas.width * 0.25);
+                    const maxX = Math.max(renderCanvas.width - marginX, renderCanvas.width * 0.75);
+                    const minY = Math.min(marginY, renderCanvas.height * 0.2);
+                    const maxY = Math.max(renderCanvas.height - marginY, renderCanvas.height * 0.8);
+
+                    const randX = minX + Math.random() * (maxX - minX);
+                    const randY = minY + Math.random() * (maxY - minY);
+
+                    ctx.save();
+                    ctx.translate(randX, randY);
+                    ctx.rotate(angleRad);
+                    ctx.drawImage(stickerImageObj, -stickerW / 2, -stickerH / 2, stickerW, stickerH);
+                    ctx.restore();
+                }
+
+                // Export final composite image with older JPEG compression level
+                lastCapturedDataUrl = renderCanvas.toDataURL('image/jpeg', 0.72);
+                renderCanvas.toBlob((blob) => {
+                    lastCapturedBlob = blob;
+                }, 'image/jpeg', 0.72);
+
+                capturedPreview.src = lastCapturedDataUrl;
+                document.getElementById('save-btn-text').textContent = 'Save';
+                previewView.classList.remove('hidden');
+            }, flashEnabled ? 120 : 20);
+        }
+
+        document.getElementById('shutter-btn').addEventListener('click', capturePhoto);
+
+        /**
+         * ============================================================================
+         * 5. PREVIEW ACTIONS: SAVE TO CAMERA ROLL OR DISCARD
+         * ============================================================================
+         */
+        function closePreviewAndResumeLiveCamera() {
+            previewView.classList.add('hidden');
+            capturedPreview.src = '';
+            lastCapturedDataUrl = null;
+            lastCapturedBlob = null;
+
+            // Ensure the live camera stream is actively playing when returning from the frozen photo
+            if (videoEl.paused && currentStream) {
+                videoEl.play().catch(() => {});
+            }
+        }
+
+        document.getElementById('discard-btn').addEventListener('click', closePreviewAndResumeLiveCamera);
+        document.getElementById('done-btn').addEventListener('click', closePreviewAndResumeLiveCamera);
+
+        document.getElementById('save-btn').addEventListener('click', async () => {
+            if (!lastCapturedDataUrl) return;
+            const saveText = document.getElementById('save-btn-text');
+
+            try {
+                // On iOS/Mobile Safari standalone web apps, Web Share API with file lets user tap "Save Image" straight to Photos
+                if (lastCapturedBlob && navigator.canShare) {
+                    const file = new File([lastCapturedBlob], `SquidSnap_${Date.now()}.jpg`, { type: 'image/jpeg' });
+                    if (navigator.canShare({ files: [file] })) {
+                        await navigator.share({
+                            files: [file]
+                        });
+                        saveText.textContent = 'Saved ✓';
+                        return;
+                    }
+                }
+            } catch (err) {
+                // User cancelled share sheet or fallback to direct download
+                if (err && err.name === 'AbortError') return;
+            }
+
+            // Standard direct download fallback
+            const link = document.createElement('a');
+            link.href = lastCapturedDataUrl;
+            link.download = `SquidSnap_${Date.now()}.jpg`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            saveText.textContent = 'Saved ✓';
+        });
+
+        /**
+         * ============================================================================
+         * 6. ONE-TIME STICKER IMPORT & APP BOOTSTRAP
+         * ============================================================================
+         */
+        document.getElementById('sticker-input').addEventListener('change', async (e) => {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+
+            try {
+                await saveStickerBlob(file);
+            } catch (err) {}
+
+            stickerImageObj = await loadHtmlImageFromBlob(file);
+            setupScreen.remove();
+            startCamera();
+        });
+
+        window.onload = async function () {
+            try {
+                const savedBlob = await loadStickerBlob();
+                if (savedBlob) {
+                    stickerImageObj = await loadHtmlImageFromBlob(savedBlob);
+                    setupScreen.remove();
+                    startCamera();
+                } else {
+                    setupScreen.classList.remove('hidden');
+                }
+            } catch (e) {
+                setupScreen.classList.remove('hidden');
+            }
+        };
+    </script>
+</body>
+</html>
